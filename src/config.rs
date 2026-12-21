@@ -185,6 +185,73 @@ fn redact_database_url(value: &str) -> String {
         .unwrap_or_else(|_| "<invalid>".into())
 }
 
+pub const POMPEII_TARGET_ENV: &str = "COLOMBO_POMPEII_TARGET";
+pub const COGNITO_DOMAIN_ENV: &str = "COLOMBO_COGNITO_DOMAIN";
+pub const COGNITO_CLIENT_ID_ENV: &str = "COLOMBO_COGNITO_CLIENT_ID";
+
+const POMPEII_PRODUCTION_ENDPOINT: &str = "https://api.pompeii.gaulatti.com:443";
+const POMPEII_LOCAL_ENDPOINT: &str = "http://host.docker.internal:50087";
+
+/// Where the Pompeii authorizer is reached. Code owns both endpoint strings;
+/// the environment only chooses between them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PompeiiTarget {
+    /// Production Pompeii over TLS. The default when the flag is unset.
+    Production,
+    /// Plaintext Compose stand-in on the Docker host.
+    Local,
+}
+
+impl PompeiiTarget {
+    pub fn endpoint(self) -> &'static str {
+        match self {
+            Self::Production => POMPEII_PRODUCTION_ENDPOINT,
+            Self::Local => POMPEII_LOCAL_ENDPOINT,
+        }
+    }
+}
+
+/// MCP and OAuth settings. Kept apart from [`Config`] so the existing
+/// configuration shape is unchanged.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct McpSettings {
+    pub pompeii_target: PompeiiTarget,
+    pub cognito_domain: Option<String>,
+    pub cognito_client_id: Option<String>,
+}
+
+impl McpSettings {
+    pub fn from_env() -> Result<Self> {
+        Self::from_values(
+            optional(POMPEII_TARGET_ENV).as_deref(),
+            optional(COGNITO_DOMAIN_ENV),
+            optional(COGNITO_CLIENT_ID_ENV),
+        )
+    }
+
+    fn from_values(
+        target: Option<&str>,
+        cognito_domain: Option<String>,
+        cognito_client_id: Option<String>,
+    ) -> Result<Self> {
+        let pompeii_target = match target.map(str::trim) {
+            None | Some("production") => PompeiiTarget::Production,
+            Some("local") => PompeiiTarget::Local,
+            Some(_) => bail!("{POMPEII_TARGET_ENV} must be unset, production, or local"),
+        };
+        if let Some(domain) = cognito_domain.as_deref()
+            && domain.contains(['/', ':', ' ', '\t'])
+        {
+            bail!("{COGNITO_DOMAIN_ENV} must be a bare host name");
+        }
+        Ok(Self {
+            pompeii_target,
+            cognito_domain,
+            cognito_client_id,
+        })
+    }
+}
+
 pub fn parse_passive_ip(value: &str) -> Result<IpAddr> {
     value
         .parse()
@@ -253,5 +320,58 @@ mod tests {
         );
         config.database_url = "mailto:somewhere".into();
         assert!(config.postgres_url().is_err());
+    }
+
+    #[test]
+    fn pompeii_target_defaults_to_production_tls_when_unset() {
+        let settings = McpSettings::from_values(None, None, None).unwrap();
+        assert_eq!(settings.pompeii_target, PompeiiTarget::Production);
+        assert_eq!(
+            settings.pompeii_target.endpoint(),
+            "https://api.pompeii.gaulatti.com:443"
+        );
+        assert_eq!(settings.cognito_domain, None);
+        assert_eq!(settings.cognito_client_id, None);
+    }
+
+    #[test]
+    fn local_flag_selects_the_plaintext_compose_stand_in() {
+        let settings = McpSettings::from_values(Some("local"), None, None).unwrap();
+        assert_eq!(settings.pompeii_target, PompeiiTarget::Local);
+        assert_eq!(
+            settings.pompeii_target.endpoint(),
+            "http://host.docker.internal:50087"
+        );
+        let explicit = McpSettings::from_values(Some(" production "), None, None).unwrap();
+        assert_eq!(explicit.pompeii_target, PompeiiTarget::Production);
+    }
+
+    #[test]
+    fn unknown_pompeii_target_and_path_like_cognito_domain_are_refused() {
+        assert!(McpSettings::from_values(Some("staging"), None, None).is_err());
+        assert!(
+            McpSettings::from_values(None, Some("https://auth.example.com".into()), None).is_err()
+        );
+        assert!(McpSettings::from_values(None, Some("auth.example.com/x".into()), None).is_err());
+        let ok =
+            McpSettings::from_values(None, Some("auth.example.com".into()), Some("client".into()))
+                .unwrap();
+        assert_eq!(ok.cognito_domain.as_deref(), Some("auth.example.com"));
+        assert_eq!(ok.cognito_client_id.as_deref(), Some("client"));
+    }
+
+    #[test]
+    fn documented_mcp_variables_match_the_config_keys() {
+        let example = include_str!("../.env.example");
+        let compose = include_str!("../compose.yaml");
+        for name in [
+            POMPEII_TARGET_ENV,
+            COGNITO_DOMAIN_ENV,
+            COGNITO_CLIENT_ID_ENV,
+        ] {
+            assert!(example.contains(name), "{name} missing from .env.example");
+        }
+        assert!(compose.contains(&format!("{POMPEII_TARGET_ENV}: \"local\"")));
+        assert!(compose.contains("host.docker.internal:host-gateway"));
     }
 }

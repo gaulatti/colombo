@@ -283,3 +283,7 @@ deliberately false documentation before validation-only draft generation.
 
 See [automatic Clouseau CI upgrades](docs/automatic-ci-upgrades.md) for the trusted
 central source, frozen engine identity, receipt compatibility and diagnostics.
+
+## MCP
+
+Colombo serves a read-only MCP endpoint at `/mcp`. See [docs/mcp.md](docs/mcp.md) for connecting, tools, permission keys, the reads-only retry decision, environment flags, and metrics.

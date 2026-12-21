@@ -20,9 +20,74 @@ pub struct Metrics {
     pub spool_operations: IntGaugeVec,
     pub spool_oldest_age: GaugeVec,
     pub spool_outcomes: IntCounterVec,
+    pub mcp_tool_calls: IntCounterVec,
+    pub mcp_auth: IntCounterVec,
+    pub mcp_oauth: IntCounterVec,
+}
+
+const MCP_TOOLS: &[&str] = &["get_health", "list_uploads", "retry_notification", "other"];
+const MCP_TOOL_RESULTS: &[&str] = &[
+    "success",
+    "denied",
+    "refused_token",
+    "unavailable",
+    "error",
+    "other",
+];
+const MCP_AUTH_RESULTS: &[&str] = &[
+    "allowed",
+    "denied",
+    "invalid",
+    "unavailable",
+    "rate_limited",
+    "other",
+];
+const MCP_OAUTH_STEPS: &[&str] = &[
+    "discovery",
+    "register",
+    "authorize",
+    "callback",
+    "token",
+    "other",
+];
+const MCP_OAUTH_RESULTS: &[&str] = &[
+    "success", "refused", "expired", "replayed", "error", "other",
+];
+
+/// Maps a value onto a closed label set; anything outside it counts as `other`.
+fn bounded(value: &str, allowed: &'static [&'static str]) -> &'static str {
+    allowed
+        .iter()
+        .copied()
+        .find(|candidate| *candidate == value)
+        .unwrap_or("other")
 }
 
 impl Metrics {
+    /// Records one MCP tool call. Unknown tool names and results count as `other`.
+    pub fn record_mcp_tool(&self, tool: &str, result: &str) {
+        self.mcp_tool_calls
+            .with_label_values(&[bounded(tool, MCP_TOOLS), bounded(result, MCP_TOOL_RESULTS)])
+            .inc();
+    }
+
+    /// Records one MCP bearer gate decision.
+    pub fn record_mcp_auth(&self, result: &str) {
+        self.mcp_auth
+            .with_label_values(&[bounded(result, MCP_AUTH_RESULTS)])
+            .inc();
+    }
+
+    /// Records one OAuth sign-in proxy step outcome.
+    pub fn record_mcp_oauth(&self, step: &str, result: &str) {
+        self.mcp_oauth
+            .with_label_values(&[
+                bounded(step, MCP_OAUTH_STEPS),
+                bounded(result, MCP_OAUTH_RESULTS),
+            ])
+            .inc();
+    }
+
     pub fn new(build_version: &str) -> Result<Arc<Self>> {
         let registry = Registry::new();
         let authentication_attempts = IntCounterVec::new(
@@ -123,6 +188,40 @@ impl Metrics {
         spool_outcomes
             .with_label_values(&["http", "accepted"])
             .inc_by(0);
+        let mcp_tool_calls = IntCounterVec::new(
+            Opts::new(
+                "colombo_mcp_tool_calls_total",
+                "MCP tool calls by tool and result",
+            ),
+            &["tool", "result"],
+        )?;
+        let mcp_auth = IntCounterVec::new(
+            Opts::new(
+                "colombo_mcp_auth_total",
+                "MCP bearer gate decisions by result",
+            ),
+            &["result"],
+        )?;
+        let mcp_oauth = IntCounterVec::new(
+            Opts::new(
+                "colombo_mcp_oauth_total",
+                "MCP OAuth sign-in proxy steps by step and result",
+            ),
+            &["step", "result"],
+        )?;
+        for tool in MCP_TOOLS {
+            for result in MCP_TOOL_RESULTS {
+                mcp_tool_calls.with_label_values(&[tool, result]).inc_by(0);
+            }
+        }
+        for result in MCP_AUTH_RESULTS {
+            mcp_auth.with_label_values(&[result]).inc_by(0);
+        }
+        for step in MCP_OAUTH_STEPS {
+            for result in MCP_OAUTH_RESULTS {
+                mcp_oauth.with_label_values(&[step, result]).inc_by(0);
+            }
+        }
 
         registry.register(Box::new(authentication_attempts.clone()))?;
         registry.register(Box::new(ftp_connection_events.clone()))?;
@@ -135,6 +234,9 @@ impl Metrics {
         registry.register(Box::new(spool_operations.clone()))?;
         registry.register(Box::new(spool_oldest_age.clone()))?;
         registry.register(Box::new(spool_outcomes.clone()))?;
+        registry.register(Box::new(mcp_tool_calls.clone()))?;
+        registry.register(Box::new(mcp_auth.clone()))?;
+        registry.register(Box::new(mcp_oauth.clone()))?;
         let build = IntGaugeVec::new(
             Opts::new("colombo_build_identity", "Running Colombo build identity"),
             &["service", "version"],
@@ -154,6 +256,9 @@ impl Metrics {
             spool_operations,
             spool_oldest_age,
             spool_outcomes,
+            mcp_tool_calls,
+            mcp_auth,
+            mcp_oauth,
         }))
     }
 
@@ -167,6 +272,44 @@ impl Metrics {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mcp_families_are_exposed_bounded_and_free_of_identifiers() {
+        let metrics = Metrics::new("test-sha").unwrap();
+        metrics.record_mcp_tool("list_uploads", "success");
+        metrics.record_mcp_tool("tenant-42-secret-name", "free text with spaces");
+        metrics.record_mcp_auth("allowed");
+        metrics.record_mcp_auth("bearer pmp_pat_secret");
+        metrics.record_mcp_oauth("callback", "replayed");
+        metrics.record_mcp_oauth("https://attacker.example/x", "error");
+        let text = String::from_utf8(metrics.encode().unwrap()).unwrap();
+        for family in [
+            "colombo_mcp_tool_calls_total",
+            "colombo_mcp_auth_total",
+            "colombo_mcp_oauth_total",
+        ] {
+            assert!(
+                text.contains(&format!("# TYPE {family} counter")),
+                "{family}"
+            );
+        }
+        assert!(text.contains("colombo_mcp_tool_calls_total{result=\"other\",tool=\"other\"} 1"));
+        assert!(
+            text.contains(
+                "colombo_mcp_tool_calls_total{result=\"success\",tool=\"list_uploads\"} 1"
+            )
+        );
+        assert!(text.contains("colombo_mcp_auth_total{result=\"other\"} 1"));
+        assert!(text.contains("colombo_mcp_oauth_total{result=\"error\",step=\"other\"} 1"));
+        assert!(text.contains("colombo_mcp_oauth_total{result=\"replayed\",step=\"callback\"} 1"));
+        for line in text.lines().filter(|line| line.starts_with("colombo_mcp_")) {
+            for forbidden in [
+                "user=", "tenant=", "token=", "url=", "text=", "secret", "pmp_pat", "attacker",
+            ] {
+                assert!(!line.contains(forbidden), "forbidden label in {line}");
+            }
+        }
+    }
 
     #[test]
     fn exposition_has_required_bounded_families_and_build() {

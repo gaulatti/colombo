@@ -1,4 +1,4 @@
-use std::{path::Path, sync::Arc};
+use std::{net::SocketAddr, path::Path, sync::Arc};
 
 use axum::{
     Json, Router,
@@ -17,7 +17,13 @@ use uuid::Uuid;
 
 use crate::{
     cms::{CmsClient, ValidationError},
+    config::PompeiiTarget,
     db,
+    mcp::{
+        McpDeps, McpState, SystemClock, authorizer,
+        oauth::CognitoHttp,
+        tools::{PoolProbe, ProbeFuture},
+    },
     metrics::Metrics,
     spool::UploadState,
     upload::UploadService,
@@ -34,7 +40,30 @@ pub struct AppState {
     pub metrics_token: Arc<str>,
 }
 
+/// The application router with MCP wired from defaults: production Pompeii
+/// target (fails closed until the wire client exists) and no Cognito client.
 pub fn router(state: AppState) -> Router {
+    let mcp = default_mcp(&state);
+    router_with_mcp(state, mcp)
+}
+
+fn default_mcp(state: &AppState) -> Arc<McpState> {
+    let deps = McpDeps {
+        authorizer: Arc::new(authorizer::production(PompeiiTarget::Production)),
+        spool: state.uploads.spool(),
+        probe: Arc::new(PoolProbe::new(state.pool.clone())),
+        cognito: None,
+        exchange: Arc::new(CognitoHttp::new().expect("HTTP client builds")),
+        clock: Arc::new(SystemClock),
+        metrics: state.metrics.clone(),
+    };
+    Arc::new(McpState::new(deps).expect("OS random source is available"))
+}
+
+/// Application router with the given MCP state. MCP and OAuth routes merge after
+/// the trace layer so query strings carrying authorization codes are never logged.
+pub fn router_with_mcp(state: AppState, mcp: Arc<McpState>) -> Router {
+    let mcp = crate::mcp::router(mcp);
     Router::new()
         .route("/", get(root))
         .route("/upload", post(upload))
@@ -46,6 +75,7 @@ pub fn router(state: AppState) -> Router {
         .layer(CatchPanicLayer::new())
         .layer(TraceLayer::new_for_http())
         .with_state(state)
+        .merge(mcp)
 }
 
 async fn root() -> Response {
@@ -59,13 +89,17 @@ async fn root() -> Response {
         .expect("static redirect response")
 }
 
-pub async fn serve(port: u16, state: AppState) -> anyhow::Result<()> {
+pub async fn serve(port: u16, state: AppState, mcp: Arc<McpState>) -> anyhow::Result<()> {
     async {
         let listener = tokio::net::TcpListener::bind(("0.0.0.0", port)).await?;
         tracing::info!(port, "HTTP listener ready");
-        axum::serve(listener, router(state))
-            .with_graceful_shutdown(shutdown_signal())
-            .await
+        // Connect info carries the peer socket address to the MCP sign-in limiter.
+        axum::serve(
+            listener,
+            router_with_mcp(state, mcp).into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .with_graceful_shutdown(shutdown_signal())
+        .await
     }
     .await
     .map_err(anyhow::Error::from)
@@ -385,12 +419,18 @@ fn error(status: StatusCode, message: &str) -> Response {
     (status, Json(ErrorBody { error: message })).into_response()
 }
 
+/// `SELECT 1` against the pool. `/health` and the MCP `get_health` probe share it.
+pub fn database_reachable(pool: &PgPool) -> ProbeFuture<'_> {
+    Box::pin(async move {
+        sqlx::query_scalar::<_, i32>("SELECT 1")
+            .fetch_one(pool)
+            .await
+            .is_ok()
+    })
+}
+
 async fn health(State(state): State<AppState>) -> Response {
-    if sqlx::query_scalar::<_, i32>("SELECT 1")
-        .fetch_one(&state.pool)
-        .await
-        .is_ok()
-    {
+    if database_reachable(&state.pool).await {
         (StatusCode::OK, Json(serde_json::json!({"status":"UP"}))).into_response()
     } else {
         (
@@ -444,6 +484,36 @@ mod tests {
     use http_body_util::BodyExt;
     use tower::ServiceExt;
 
+    // Keep every HTTP fixture on the injected path: the default router builds
+    // a real Cognito HTTP client even when the request is unrelated to OAuth.
+    fn mocked_app(state: AppState) -> Router {
+        let mcp =
+            crate::mcp::test_support::state(crate::mcp::test_support::MockAuthorizer::answering(
+                crate::mcp::authorizer::Verdict::Undecided,
+            ));
+        router_with_mcp(state, mcp)
+    }
+
+    #[test]
+    fn router_test_paths_require_mocked_mcp_dependencies() {
+        // Inspect the compiled-in source without opening a file or constructing
+        // the database-backed AppState used by the older HTTP fixtures.
+        let (_, tests) = include_str!("http.rs")
+            .split_once("#[cfg(test)]\nmod tests {")
+            .unwrap();
+        for constructor in [
+            concat!("router", "("),
+            concat!("default_mcp", "("),
+            concat!("CognitoHttp::", "new("),
+            concat!("ReqwestForm::", "new("),
+        ] {
+            assert!(
+                !tests.contains(constructor),
+                "HTTP test paths must inject mocked MCP dependencies: {constructor}"
+            );
+        }
+    }
+
     struct Fixture {
         _temp: tempfile::TempDir,
         _mock: Mock,
@@ -492,7 +562,7 @@ mod tests {
                     .header("X-Colombo-Username", username)
                     .header("X-Colombo-Password", password);
             }
-            router(self.state.clone())
+            mocked_app(self.state.clone())
                 .oneshot(request.body(Body::from(body.to_owned())).unwrap())
                 .await
                 .unwrap()
@@ -522,7 +592,7 @@ mod tests {
                 .header("content-type", "multipart/form-data; boundary=test")
                 .body(Body::from(FILE))
                 .unwrap();
-            let response = router(state).oneshot(request).await.unwrap();
+            let response = mocked_app(state).oneshot(request).await.unwrap();
             assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
             let body = response.into_body().collect().await.unwrap().to_bytes();
             assert_eq!(
@@ -650,7 +720,7 @@ mod tests {
             let input = std::io::Cursor::new(prefix.into_bytes())
                 .chain(tokio::io::repeat(b'x').take(MAX_UPLOAD_BYTES as u64 + 1))
                 .chain(std::io::Cursor::new(b"\r\n--test--\r\n"));
-            let response = router(f.state.clone())
+            let response = mocked_app(f.state.clone())
                 .oneshot(
                     axum::http::Request::post("/upload")
                         .header("X-Colombo-Username", "photographer")
@@ -690,7 +760,7 @@ mod tests {
             .body(Body::from(FILE))
             .unwrap();
         assert_eq!(
-            router(f.state.clone())
+            mocked_app(f.state.clone())
                 .oneshot(request)
                 .await
                 .unwrap()
@@ -825,7 +895,7 @@ mod tests {
             .body(Body::empty())
             .unwrap();
         assert_eq!(
-            router(f.state.clone())
+            mocked_app(f.state.clone())
                 .oneshot(request)
                 .await
                 .unwrap()
@@ -895,13 +965,29 @@ mod tests {
         );
         let occupied = std::net::TcpListener::bind("0.0.0.0:0").unwrap();
         assert!(
-            serve(occupied.local_addr().unwrap().port(), f.state.clone())
-                .await
-                .is_err()
+            serve(
+                occupied.local_addr().unwrap().port(),
+                f.state.clone(),
+                crate::mcp::test_support::state(
+                    crate::mcp::test_support::MockAuthorizer::answering(
+                        crate::mcp::authorizer::Verdict::Undecided,
+                    )
+                )
+            )
+            .await
+            .is_err()
         );
         let _ = tokio::time::timeout(
             std::time::Duration::from_millis(50),
-            serve(0, f.state.clone()),
+            serve(
+                0,
+                f.state.clone(),
+                crate::mcp::test_support::state(
+                    crate::mcp::test_support::MockAuthorizer::answering(
+                        crate::mcp::authorizer::Verdict::Undecided,
+                    ),
+                ),
+            ),
         )
         .await;
         assert_eq!(
@@ -924,7 +1010,7 @@ mod tests {
             if let Some(token) = token {
                 request = request.header(header::AUTHORIZATION, token);
             }
-            let response = router(f.state.clone())
+            let response = mocked_app(f.state.clone())
                 .oneshot(request.body(Body::empty()).unwrap())
                 .await
                 .unwrap();

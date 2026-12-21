@@ -121,6 +121,11 @@ impl UploadService {
         })
     }
 
+    /// The durable spool this service writes. MCP read tools share the same handle.
+    pub fn spool(&self) -> Arc<Spool> {
+        self.spool.clone()
+    }
+
     pub async fn new(
         pool: PgPool,
         cms: CmsClient,
@@ -938,7 +943,11 @@ mod tests {
             metrics: service.metrics.clone(),
             metrics_token: Arc::from(""),
         };
-        let http = tokio::spawn(crate::http::serve(0, state));
+        let mcp =
+            crate::mcp::test_support::state(crate::mcp::test_support::MockAuthorizer::answering(
+                crate::mcp::authorizer::Verdict::Undecided,
+            ));
+        let http = tokio::spawn(crate::http::serve(0, state, mcp));
         tokio::time::sleep(StdDuration::from_millis(20)).await;
         assert!(
             std::process::Command::new("/bin/kill")
