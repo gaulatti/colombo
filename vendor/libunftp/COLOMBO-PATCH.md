@@ -14,7 +14,9 @@ persistent camera clients.
 Colombo also snapshots restart state before executing a data command instead
 of holding the shared FTP session mutex for the duration of the transfer. This
 keeps the pooled control listener responsive when a camera abandons its control
-connection but leaves its data socket open.
+connection but leaves its data socket open. Taking that snapshot also consumes
+the `REST` offset, so a failed resume cannot shift the camera's next full
+transfer (covered by `tests/runtime.rs`).
 
 The regression is exercised by `tests/ftp_pasv_state.py` through the public FTP
 protocol boundary, including an abandoned `STOR` followed by a new control

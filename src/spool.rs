@@ -180,7 +180,9 @@ impl Spool {
         set_private_dir(&spool.staging_dir())?;
         set_private_dir(&spool.quarantine_dir())?;
         set_private_dir(&spool.root.join("ftp-incoming"))?;
-        spool.clear_incomplete_staging()?;
+        clear_dir(&spool.staging_dir())?;
+        // Nothing here was acknowledged to a camera, and no session outlives the process.
+        clear_dir(&spool.root.join("ftp-incoming"))?;
         sync_dir(&spool.root)?;
         Ok(spool)
     }
@@ -451,19 +453,19 @@ impl Spool {
     fn quarantine_dir(&self) -> PathBuf {
         self.root.join("quarantine")
     }
+}
 
-    fn clear_incomplete_staging(&self) -> Result<()> {
-        for entry in fs::read_dir(self.staging_dir())? {
-            let entry = entry?;
-            let path = entry.path();
-            if entry.file_type()?.is_dir() {
-                fs::remove_dir_all(path)?;
-            } else {
-                fs::remove_file(path)?;
-            }
+fn clear_dir(dir: &Path) -> Result<()> {
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        if entry.file_type()?.is_dir() {
+            fs::remove_dir_all(path)?;
+        } else {
+            fs::remove_file(path)?;
         }
-        sync_dir(&self.staging_dir())
     }
+    sync_dir(dir)
 }
 
 fn read_json<T: DeserializeOwned>(path: &Path) -> Result<T> {
@@ -616,8 +618,13 @@ mod tests {
         fs::write(spool.staging_dir().join("temporary"), b"partial").unwrap();
         fs::write(spool.operations_dir().join("loose-file"), b"unrelated").unwrap();
         fs::create_dir(spool.operations_dir().join("not-an-id")).unwrap();
+        let ingress = root.join("ftp-incoming");
+        fs::write(ingress.join("IMG_0001.JPG"), b"partial").unwrap();
+        fs::create_dir(ingress.join("session-old")).unwrap();
+        fs::write(ingress.join("session-old/IMG_0001.JPG"), b"partial").unwrap();
         let reopened = Spool::open(root).unwrap();
         assert!(reopened.operation_ids().unwrap().is_empty());
+        assert_eq!(fs::read_dir(ingress).unwrap().count(), 0);
         assert_eq!(fs::read_dir(reopened.staging_dir()).unwrap().count(), 0);
     }
 
