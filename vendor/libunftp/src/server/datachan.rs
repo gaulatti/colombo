@@ -117,8 +117,10 @@ where
                 // retaining the guard across it prevents pooled-listener
                 // cleanup from accepting or greeting any other client.
                 let start_pos = {
-                    let session = session_arc.lock().await;
-                    session.start_pos
+                    let mut session = session_arc.lock().await;
+                    // REST applies only to the transfer that follows it, even
+                    // when that transfer fails.
+                    std::mem::take(&mut session.start_pos)
                 };
                 self.handle_incoming(DataChanMsg::ExternalCommand(command), start_pos).await;
             },

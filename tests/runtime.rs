@@ -336,3 +336,329 @@ async fn unavailable_temporary_storage_rejects_authenticated_uploads() {
     mock.abort();
     database.close().await;
 }
+
+type FtpLines = tokio::io::BufReader<tokio::net::TcpStream>;
+
+async fn ftp_command(control: &mut FtpLines, command: &str) -> String {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+    if !command.is_empty() {
+        control
+            .get_mut()
+            .write_all(format!("{command}\r\n").as_bytes())
+            .await
+            .unwrap();
+    }
+    let mut reply = String::new();
+    tokio::time::timeout(Duration::from_secs(10), control.read_line(&mut reply))
+        .await
+        .expect("FTP reply")
+        .unwrap();
+    reply
+}
+
+async fn ftp_login(port: &str, key: &str) -> FtpLines {
+    let socket = tokio::net::TcpStream::connect(format!("127.0.0.1:{port}"))
+        .await
+        .unwrap();
+    let mut control = tokio::io::BufReader::new(socket);
+    assert!(ftp_command(&mut control, "").await.starts_with("220"));
+    assert!(
+        ftp_command(&mut control, "USER camera")
+            .await
+            .starts_with("331")
+    );
+    assert!(
+        ftp_command(&mut control, &format!("PASS {key}"))
+            .await
+            .starts_with("230")
+    );
+    control
+}
+
+async fn ftp_store(control: &mut FtpLines, command: &str) -> tokio::net::TcpStream {
+    let reply = ftp_command(control, "PASV").await;
+    let endpoint: Vec<u16> = reply[reply.find('(').unwrap() + 1..reply.find(')').unwrap()]
+        .split(',')
+        .map(|value| value.parse().unwrap())
+        .collect();
+    let data = tokio::net::TcpStream::connect(("127.0.0.1", endpoint[4] * 256 + endpoint[5]))
+        .await
+        .unwrap();
+    assert!(ftp_command(control, command).await.starts_with("150"));
+    data
+}
+
+/// Every accepted picture as (assignment, original filename, bytes), sorted.
+fn accepted_pictures(spool: &std::path::Path) -> Vec<(String, String, Vec<u8>)> {
+    let mut pictures: Vec<_> = std::fs::read_dir(spool.join("operations"))
+        .unwrap()
+        .map(|entry| {
+            let operation = entry.unwrap().path();
+            let record: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(operation.join("record.json")).unwrap())
+                    .unwrap();
+            (
+                record["assignment_id"].as_str().unwrap().to_owned(),
+                record["original_filename"].as_str().unwrap().to_owned(),
+                std::fs::read(operation.join("content")).unwrap(),
+            )
+        })
+        .collect();
+    pictures.sort();
+    pictures
+}
+
+/// A running gateway whose fictional CMS uses each key as the assignment ID.
+struct CameraServer {
+    database: Database,
+    mock: tokio::task::JoinHandle<()>,
+    runtime: Runtime,
+    ftp_port: String,
+}
+impl CameraServer {
+    async fn start() -> Self {
+        // The pooled listener binds its whole range, so parallel servers need separate ones.
+        static NEXT_PASSIVE_PORT: std::sync::atomic::AtomicU16 =
+            std::sync::atomic::AtomicU16::new(42000);
+        let passive = NEXT_PASSIVE_PORT.fetch_add(20, std::sync::atomic::Ordering::Relaxed);
+        let passive_ports = format!("{passive}-{}", passive + 19);
+        let database = Database::new().await;
+        sqlx::migrate!("./migrations")
+            .run(&database.pool)
+            .await
+            .unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        // The key selects the assignment. Storage answers 503 so accepted bytes stay in the spool.
+        let mock = tokio::spawn(async move {
+            let router = axum::Router::new()
+            .route(
+                "/validate",
+                axum::routing::post(|body: axum::Json<serde_json::Value>| async move {
+                    let assignment = body["key"].as_str().unwrap().to_owned();
+                    axum::Json(serde_json::json!({"assignmentId":assignment,"upload":{"accessKeyId":"access","secretAccessKey":"secret","sessionToken":"token","region":"us-east-1","bucket":"uploads","keyPrefix":assignment,"expiresAt":"2099-01-01T00:00:00Z"}}))
+                }),
+            )
+            .fallback(|| async { axum::http::StatusCode::SERVICE_UNAVAILABLE });
+            axum::serve(listener, router).await.unwrap()
+        });
+        sqlx::query("INSERT INTO tenants(name,ftp_username,api_key,validation_endpoint,photo_endpoint) VALUES ('Camera fixture','camera','fictional-key',$1,$1)")
+        .bind(format!("{url}/validate"))
+        .execute(&database.pool)
+        .await
+        .unwrap();
+        let ports: Vec<_> = (0..2)
+            .map(|_| std::net::TcpListener::bind("127.0.0.1:0").unwrap())
+            .collect();
+        let port = ports[0].local_addr().unwrap().port().to_string();
+        let ftp_port = ports[1].local_addr().unwrap().port().to_string();
+        drop(ports);
+        let runtime = Runtime::start(
+            &database,
+            &[
+                ("PORT", &port),
+                ("COLOMBO_FTP_ENABLED", "true"),
+                ("COLOMBO_FTP_PORT", &ftp_port),
+                ("COLOMBO_FTP_PASSIVE_PORTS", &passive_ports),
+                ("COLOMBO_FTP_PASSIVE_EXTERNAL_ADDRESS", "127.0.0.1"),
+                ("AWS_ENDPOINT_URL_S3", &url),
+                ("AWS_EC2_METADATA_DISABLED", "true"),
+                ("AWS_MAX_ATTEMPTS", "1"),
+            ],
+        );
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while tokio::net::TcpStream::connect(format!("127.0.0.1:{ftp_port}"))
+            .await
+            .is_err()
+        {
+            assert!(Instant::now() < deadline);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        Self {
+            database,
+            mock,
+            runtime,
+            ftp_port,
+        }
+    }
+    fn spool(&self) -> std::path::PathBuf {
+        self.runtime._temp.path().join("spool")
+    }
+    async fn stop(mut self) {
+        self.mock.abort();
+        self.runtime.child.kill().unwrap();
+        self.runtime.wait();
+        self.database.close().await;
+    }
+}
+
+#[tokio::test]
+async fn simultaneous_cameras_sending_the_same_filename_keep_their_own_pictures() {
+    use tokio::io::AsyncWriteExt;
+    let server = CameraServer::start().await;
+    let (ftp_port, spool) = (server.ftp_port.clone(), server.spool());
+
+    // Different lengths and bytes, overlapping in time: neither may leak into the other.
+    let mut first = ftp_login(&ftp_port, "assignment-a").await;
+    let mut second = ftp_login(&ftp_port, "assignment-b").await;
+    let (first_picture, second_picture) = (vec![b'a'; 300_000], vec![b'b'; 200_000]);
+    let mut first_data = ftp_store(&mut first, "STOR IMG_0001.JPG").await;
+    first_data
+        .write_all(&first_picture[..150_000])
+        .await
+        .unwrap();
+    let mut second_data = ftp_store(&mut second, "STOR IMG_0001.JPG").await;
+    second_data
+        .write_all(&second_picture[..100_000])
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    first_data
+        .write_all(&first_picture[150_000..])
+        .await
+        .unwrap();
+    drop(first_data);
+    let first_reply = ftp_command(&mut first, "").await;
+    second_data
+        .write_all(&second_picture[100_000..])
+        .await
+        .unwrap();
+    drop(second_data);
+    let second_reply = ftp_command(&mut second, "").await;
+    let accepted = accepted_pictures(&spool);
+    for (assignment, _, bytes) in &accepted {
+        let own = if assignment == "assignment-a" {
+            b'a'
+        } else {
+            b'b'
+        };
+        let foreign = bytes.iter().filter(|byte| **byte != own).count();
+        assert_eq!(foreign, 0, "{assignment} holds bytes it never sent");
+    }
+    assert!(first_reply.starts_with("226"), "{first_reply}");
+    assert!(second_reply.starts_with("226"), "{second_reply}");
+    let summary: Vec<_> = accepted
+        .iter()
+        .map(|(assignment, name, bytes)| (assignment.as_str(), name.as_str(), bytes.len()))
+        .collect();
+    assert_eq!(
+        summary,
+        [
+            ("assignment-a", "IMG_0001.JPG", 300_000),
+            ("assignment-b", "IMG_0001.JPG", 200_000),
+        ]
+    );
+    assert!(
+        accepted[0].2 == first_picture,
+        "first picture was corrupted"
+    );
+    assert!(
+        accepted[1].2 == second_picture,
+        "second picture was corrupted"
+    );
+
+    drop((first, second));
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn camera_sessions_are_private_resumable_and_removed_when_they_end() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let server = CameraServer::start().await;
+    let (ftp_port, spool) = (server.ftp_port.clone(), server.spool());
+    let ingress = spool.join("ftp-incoming");
+    let picture: Vec<u8> = (0..200_000_u32).map(|value| (value % 251) as u8).collect();
+
+    // The destination folder does not have to exist, whichever way the camera asks for it.
+    let mut camera = ftp_login(&ftp_port, "assignment-a").await;
+    assert!(
+        ftp_command(&mut camera, "CWD /DCIM/100CANON")
+            .await
+            .starts_with("250")
+    );
+    assert!(
+        ftp_command(&mut camera, "MKD extra")
+            .await
+            .starts_with("257")
+    );
+    let mut data = ftp_store(&mut camera, "STOR /other/IMG_0002.JPG").await;
+    data.write_all(b"in a folder").await.unwrap();
+    drop(data);
+    assert!(ftp_command(&mut camera, "").await.starts_with("226"));
+
+    // Break the transfer with a connection reset, leaving a partial picture.
+    let mut data = ftp_store(&mut camera, "STOR IMG_0001.JPG").await;
+    data.write_all(&picture[..100_000]).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    data.set_zero_linger().unwrap();
+    drop(data);
+    let reply = ftp_command(&mut camera, "").await;
+    assert!(!reply.starts_with("226"), "{reply}");
+    let reply = ftp_command(&mut camera, "SIZE IMG_0001.JPG").await;
+    let held: usize = reply.trim().strip_prefix("213 ").unwrap().parse().unwrap();
+    assert!(held > 0 && held <= 100_000, "{held}");
+
+    // Another camera can neither see, read, delete nor resume it.
+    let mut other = ftp_login(&ftp_port, "assignment-b").await;
+    let mut listing = String::new();
+    let mut data = ftp_store(&mut other, "NLST").await;
+    data.read_to_string(&mut listing).await.unwrap();
+    assert_eq!(listing, "");
+    assert!(ftp_command(&mut other, "").await.starts_with("226"));
+    for command in ["SIZE", "DELE"] {
+        let reply = ftp_command(
+            &mut other,
+            &format!("{command} /DCIM/100CANON/IMG_0001.JPG"),
+        )
+        .await;
+        assert!(reply.starts_with("550"), "{command}: {reply}");
+    }
+    let resume = format!("REST {held}");
+    assert!(ftp_command(&mut other, &resume).await.starts_with("350"));
+    let data = ftp_store(&mut other, "STOR IMG_0001.JPG").await;
+    assert!(ftp_command(&mut other, "").await.starts_with("550"));
+    drop(data);
+    // The refused offset must not shift the full transfer that follows it.
+    let mut data = ftp_store(&mut other, "STOR IMG_0001.JPG").await;
+    data.write_all(b"sent again in full").await.unwrap();
+    drop(data);
+    assert!(ftp_command(&mut other, "").await.starts_with("226"));
+
+    // An offset beyond the partial would leave a gap; the true one resumes it.
+    let beyond = format!("REST {}", held + 1);
+    assert!(ftp_command(&mut camera, &beyond).await.starts_with("350"));
+    let data = ftp_store(&mut camera, "STOR IMG_0001.JPG").await;
+    assert!(ftp_command(&mut camera, "").await.starts_with("550"));
+    drop(data);
+    assert!(ftp_command(&mut camera, &resume).await.starts_with("350"));
+    let mut data = ftp_store(&mut camera, "STOR IMG_0001.JPG").await;
+    data.write_all(&picture[held..]).await.unwrap();
+    drop(data);
+    assert!(ftp_command(&mut camera, "").await.starts_with("226"));
+
+    let expected = [
+        ("assignment-a", "IMG_0001.JPG", picture),
+        ("assignment-a", "IMG_0002.JPG", b"in a folder".to_vec()),
+        (
+            "assignment-b",
+            "IMG_0001.JPG",
+            b"sent again in full".to_vec(),
+        ),
+    ]
+    .map(|(assignment, name, bytes)| (assignment.to_owned(), name.to_owned(), bytes));
+    assert!(accepted_pictures(&spool) == expected);
+
+    // A clean goodbye and a dropped connection both remove the session's directory.
+    assert_eq!(std::fs::read_dir(&ingress).unwrap().count(), 2);
+    assert!(ftp_command(&mut camera, "QUIT").await.starts_with("221"));
+    drop((camera, other));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while std::fs::read_dir(&ingress).unwrap().count() > 0 {
+        assert!(
+            Instant::now() < deadline,
+            "session directory was left behind"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    server.stop().await;
+}

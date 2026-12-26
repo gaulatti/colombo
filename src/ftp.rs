@@ -8,13 +8,15 @@ use async_trait::async_trait;
 use dashmap::DashMap;
 use libunftp::{ServerBuilder, options::PassiveHost};
 use sqlx::PgPool;
+use tempfile::TempDir;
 use unftp_core::{
     auth::{
         AuthenticationError, Authenticator, Credentials, Principal, UserDetail, UserDetailError,
         UserDetailProvider,
     },
     storage::{
-        Error as StorageError, ErrorKind, Fileinfo, Result as StorageResult, StorageBackend,
+        Error as StorageError, ErrorKind, Fileinfo, Metadata, Result as StorageResult,
+        StorageBackend,
     },
 };
 use unftp_sbe_fs::{Filesystem, Meta};
@@ -49,8 +51,12 @@ impl Debug for ColomboUser {
 }
 impl UserDetail for ColomboUser {}
 
+/// Lives as long as the FTP session and any transfer it still has open.
 struct SessionLease {
     session: Arc<SessionHandle>,
+    /// Private to this session, so equal camera filenames never share a file.
+    /// Dropping it removes the directory and any unaccepted partial transfer.
+    ingress: TempDir,
     metrics: Arc<Metrics>,
 }
 impl Drop for SessionLease {
@@ -69,6 +75,14 @@ struct FtpAuth {
     master_password: Option<String>,
     pending: Arc<DashMap<String, ColomboUser>>,
     metrics: Arc<Metrics>,
+    ftp_root: PathBuf,
+}
+
+/// Creates an empty, uniquely named directory readable only by this service.
+fn session_ingress(ftp_root: &Path) -> std::io::Result<TempDir> {
+    tempfile::Builder::new()
+        .prefix("session-")
+        .tempdir_in(ftp_root)
 }
 
 impl Debug for FtpAuth {
@@ -150,6 +164,17 @@ impl Authenticator for FtpAuth {
                 }
             }
         };
+        let ingress = match session_ingress(&self.ftp_root) {
+            Ok(ingress) => ingress,
+            Err(error) => {
+                tracing::error!(%error, "FTP session ingress directory could not be created");
+                self.metrics
+                    .authentication_attempts
+                    .with_label_values(&["ftp", "unavailable"])
+                    .inc();
+                return Err(AuthenticationError::new("FTP ingress unavailable"));
+            }
+        };
         if self.master_password.as_deref() != Some(password) {
             self.metrics
                 .authentication_attempts
@@ -161,6 +186,7 @@ impl Authenticator for FtpAuth {
             username: username.to_owned(),
             lease: Arc::new(SessionLease {
                 session: SessionHandle::new(session),
+                ingress,
                 metrics: self.metrics.clone(),
             }),
         };
@@ -222,13 +248,29 @@ impl ColomboStorage {
             uploads,
         })
     }
+
+    /// Creates the missing folders in `path`. Each session starts empty, so a
+    /// camera configured with a destination folder must not depend on another
+    /// session having created it.
+    async fn ensure_folders(&self, user: &ColomboUser, path: &Path) -> StorageResult<()> {
+        let mut folder = PathBuf::new();
+        for component in path.strip_prefix("/").unwrap_or(path).components() {
+            folder.push(component);
+            if self.inner.metadata(user, &folder).await.is_err() {
+                self.inner.mkd(user, &folder).await?;
+            }
+        }
+        Ok(())
+    }
 }
 
 #[async_trait]
 impl StorageBackend<ColomboUser> for ColomboStorage {
     type Metadata = Meta;
     fn enter(&mut self, user: &ColomboUser) -> std::io::Result<()> {
-        self.inner.enter(user)
+        self.root = user.lease.ingress.path().to_path_buf();
+        self.inner = Filesystem::new(self.root.clone())?;
+        Ok(())
     }
     fn supported_features(&self) -> u32 {
         <Filesystem as StorageBackend<ColomboUser>>::supported_features(&self.inner)
@@ -271,6 +313,16 @@ impl StorageBackend<ColomboUser> for ColomboStorage {
             .strip_prefix("/")
             .unwrap_or(path.as_ref())
             .to_path_buf();
+        if start > 0 {
+            // Resuming past the bytes this session holds would pad the picture
+            // with zeros. Refuse, so the camera sends it again from the start.
+            let held = self.inner.metadata(user, &relative).await?.len();
+            if start > held {
+                return Err(ErrorKind::PermanentFileNotAvailable.into());
+            }
+        }
+        self.ensure_folders(user, relative.parent().unwrap_or(&relative))
+            .await?;
         let bytes = self.inner.put(user, input, &relative, start).await?;
         let filename = relative
             .file_name()
@@ -323,6 +375,7 @@ impl StorageBackend<ColomboUser> for ColomboStorage {
         user: &ColomboUser,
         path: P,
     ) -> StorageResult<()> {
+        self.ensure_folders(user, path.as_ref()).await?;
         self.inner.cwd(user, path).await
     }
 }
@@ -420,6 +473,7 @@ pub async fn serve(
         master_password: config.master_password.clone(),
         pending: pending.clone(),
         metrics: metrics.clone(),
+        ftp_root: root.clone(),
     });
     let provider = Arc::new(UserProvider { pending, metrics });
     let mut builder = ServerBuilder::new(Box::new(move || {
@@ -471,7 +525,39 @@ mod tests {
             master_password: Some("support-password".into()),
             pending: Arc::new(DashMap::new()),
             metrics,
+            ftp_root: std::env::temp_dir(),
         }
+    }
+
+    fn user(ftp_root: &Path) -> ColomboUser {
+        let metrics = Metrics::new("test").unwrap();
+        metrics.ftp_sessions.inc();
+        ColomboUser {
+            username: "photographer".into(),
+            lease: Arc::new(SessionLease {
+                session: SessionHandle::new(test_support::session("http://unused")),
+                ingress: session_ingress(ftp_root).unwrap(),
+                metrics,
+            }),
+        }
+    }
+
+    #[tokio::test]
+    async fn unavailable_ingress_refuses_the_login() {
+        let metrics = Metrics::new("test").unwrap();
+        let pool = test_support::database().await;
+        test_support::seed(&pool, &test_support::session("http://unused")).await;
+        let temp = tempfile::tempdir().unwrap();
+        let mut auth = auth(pool, metrics.clone());
+        auth.ftp_root = temp.path().join("missing");
+        assert!(
+            auth.authenticate("photographer", &Credentials::from("support-password"))
+                .await
+                .is_err()
+        );
+        assert!(auth.pending.is_empty());
+        let text = String::from_utf8(metrics.encode().unwrap()).unwrap();
+        assert!(text.contains("result=\"unavailable\",source=\"ftp\"} 1"));
     }
 
     #[tokio::test]
@@ -578,15 +664,8 @@ mod tests {
         let spool = Arc::new(Spool::open(root.clone()).unwrap());
         let pool = test_support::database().await;
         let uploads = UploadService::isolated(pool, spool.clone());
-        let metrics = Metrics::new("test").unwrap();
-        metrics.ftp_sessions.inc();
-        let user = ColomboUser {
-            username: "photographer".into(),
-            lease: Arc::new(SessionLease {
-                session: SessionHandle::new(test_support::session("http://unused")),
-                metrics,
-            }),
-        };
+        let user = user(&root.join("ftp-incoming"));
+        let ingress = user.lease.ingress.path().to_path_buf();
         let mut storage = ColomboStorage::new(root.join("ftp-incoming"), uploads).unwrap();
         assert!(format!("{storage:?}").contains("ColomboStorage"));
         <ColomboStorage as StorageBackend<ColomboUser>>::enter(&mut storage, &user).unwrap();
@@ -609,7 +688,7 @@ mod tests {
             10
         );
         assert_eq!(spool.operation_ids().unwrap().len(), 1);
-        std::fs::write(root.join("ftp-incoming/folder/file.txt"), b"readable").unwrap();
+        std::fs::write(ingress.join("folder/file.txt"), b"readable").unwrap();
         storage.metadata(&user, "folder/file.txt").await.unwrap();
         assert_eq!(storage.list(&user, "folder").await.unwrap().len(), 1);
         let mut file = storage.get(&user, "folder/file.txt", 0).await.unwrap();
@@ -661,6 +740,9 @@ mod tests {
                 .await
                 .is_err()
         );
+        assert!(storage.cwd(&user, "/folder/../..").await.is_err());
+        drop(user);
+        assert!(!ingress.exists());
         assert!(ColomboStorage::new(temp.path().join("missing"), storage.uploads.clone()).is_err());
     }
 }
