@@ -81,10 +81,7 @@ pub fn router_with_mcp(state: AppState, mcp: Arc<McpState>) -> Router {
 async fn root() -> Response {
     Response::builder()
         .status(StatusCode::FOUND)
-        .header(
-            header::LOCATION,
-            "https://www.youtube.com/watch?v=KieE_MLv-ZY",
-        )
+        .header(header::LOCATION, "https://gaulatti.com/portfolio/colombo")
         .body(Body::empty())
         .expect("static redirect response")
 }
@@ -1047,12 +1044,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn root_preserves_v1_redirect_contract() {
+    async fn root_redirects_to_the_project_page() {
         let response = root().await;
         assert_eq!(response.status(), StatusCode::FOUND);
         assert_eq!(
             response.headers()[header::LOCATION],
-            "https://www.youtube.com/watch?v=KieE_MLv-ZY"
+            "https://gaulatti.com/portfolio/colombo"
         );
     }
 
