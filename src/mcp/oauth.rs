@@ -354,7 +354,7 @@ async fn authorize(
         Ok(started) => {
             proxy.record("authorize", "success");
             let mut response = match &started.consent_host {
-                Some(host) => consent_page(&proxy, &started.pending_id, host),
+                Some(host) => consent_page(host),
                 None => cognito_redirect(started.cognito, &started.pending_id, &started.verifier),
             };
             response
@@ -474,20 +474,17 @@ fn cognito_redirect(cognito: &CognitoClient, pending_id: &str, verifier: &str) -
     see_other(url.as_str())
 }
 
-fn consent_page(proxy: &OAuthProxy, pending_id: &str, host: &str) -> Response {
+/// The consent page. The pinned frame has no form and no way to send a POST,
+/// and a link to `POST /oauth/consent` would be a GET, so the page offers no
+/// continue action. The consent nonce cookie is still set as before.
+fn consent_page(host: &str) -> Response {
     let nonce = random_token();
-    let mac = proxy.mac(pending_id, &nonce);
+    let title = format!("Connect {host} to Colombo");
     let body = format!(
-        "<!doctype html><html><head><meta charset=\"utf-8\"><title>Allow access to Colombo</title></head>\
-         <body><h1>Allow {host} to use Colombo?</h1>\
-         <p>You will sign in with Cognito. {host} then gets access to your Colombo uploads.</p>\
-         <form method=\"post\" action=\"/oauth/consent\">\
-         <input type=\"hidden\" name=\"pending\" value=\"{pending_id}\">\
-         <input type=\"hidden\" name=\"nonce\" value=\"{nonce}\">\
-         <input type=\"hidden\" name=\"mac\" value=\"{mac}\">\
-         <button type=\"submit\">Allow</button></form></body></html>",
-        host = html_escape(host),
+        "<p><strong>{}</strong> is asking to use Colombo as you.</p><p class=\"note\">If you did not start this from a client, close this page.</p>",
+        html_escape(host),
     );
+    let body = pinned_page("consent", &title, &body);
     let cookie = format!(
         "{CONSENT_COOKIE}={nonce}; Path=/oauth; HttpOnly; Secure; SameSite=Strict; Max-Age={}",
         PENDING_TTL.as_secs()
@@ -501,6 +498,68 @@ fn consent_page(proxy: &OAuthProxy, pending_id: &str, host: &str) -> Response {
         Html(body),
     )
         .into_response()
+}
+
+pub(super) fn connect_page(endpoint: &str) -> String {
+    let title = "Colombo MCP server";
+    let body = format!(
+        "<p>This address is the MCP endpoint for Colombo. It is not a web page to use.</p><p>Add <code>{}</code> as a custom connector in your MCP client, then sign in when the client asks.</p>",
+        html_escape(endpoint),
+    );
+    pinned_page("connect", title, &body)
+}
+
+/// The one document every MCP sign-in HTML page renders through. Four slots
+/// are filled: `{{PRODUCT}}`, `{{KIND}}`, `{{TITLE}}` and `{{BODY}}`.
+const PINNED_FRAME: &str = r#"<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex">
+<meta name="color-scheme" content="light dark">
+<title>{{TITLE}} · {{PRODUCT}}</title>
+<style>
+:root{--bg:#f9f6f2;--card:#ffffff;--text:#2d2d2d;--muted:#595959;--line:rgba(230,213,184,.7);--accent:#2c5784;--on-accent:#ffffff;--warn:#a65d57;--shadow:0 2px 5px rgba(26,55,77,.045),0 18px 42px -22px rgba(26,55,77,.24)}
+@media (prefers-color-scheme:dark){:root{--bg:#0d1821;--card:#182533;--text:#f0f4f8;--muted:#b8c5d6;--line:rgba(184,197,214,.18);--accent:#5ba3f5;--on-accent:#0d1821;--warn:#d47b75;--shadow:none}}
+*{box-sizing:border-box}
+body{margin:0;min-height:100vh;display:grid;place-items:center;padding:24px;background:var(--bg);color:var(--text);font:14px/1.55 'Encode Sans',ui-sans-serif,system-ui,sans-serif;-webkit-font-smoothing:antialiased}
+main{width:100%;max-width:420px;padding:32px;background:var(--card);border:1px solid var(--line);border-radius:12px;box-shadow:var(--shadow)}
+.product{margin:0 0 24px;font-size:11px;font-weight:600;letter-spacing:.1em;text-transform:uppercase;color:var(--muted)}
+h1{margin:0 0 12px;font-size:20px;line-height:1.3;font-weight:600;letter-spacing:-.02em}
+p{margin:0 0 12px;color:var(--muted)}
+p strong,code{color:var(--text)}
+code{font:13px ui-monospace,'SF Mono',Menlo,Consolas,monospace;overflow-wrap:anywhere}
+.action{display:block;margin:24px 0 0;padding:0 16px;height:40px;line-height:40px;text-align:center;font-weight:600;text-decoration:none;color:var(--on-accent);background:var(--accent);border-radius:7px}
+.action:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+.note{margin:24px 0 0;padding-top:16px;border-top:1px solid var(--line);font-size:12px}
+main[data-kind="refused"] h1,main[data-kind="unavailable"] h1{color:var(--warn)}
+</style>
+</head>
+<body>
+<main data-kind="{{KIND}}">
+<p class="product">{{PRODUCT}}</p>
+<h1>{{TITLE}}</h1>
+{{BODY}}
+</main>
+</body>
+</html>"#;
+
+const PRODUCT: &str = "Colombo";
+
+/// Renders one sign-in page through the pinned frame. `title` is escaped here;
+/// `body` is markup built by the caller from escaped values only. Slots are
+/// filled in one pass per slot with the body inserted last, so no inserted
+/// value is scanned for another slot marker.
+fn pinned_page(kind: &str, title: &str, body: &str) -> String {
+    let (head, tail) = PINNED_FRAME
+        .split_once("{{BODY}}")
+        .expect("the pinned frame has a body slot");
+    let head = head
+        .replace("{{KIND}}", kind)
+        .replace("{{PRODUCT}}", PRODUCT)
+        .replace("{{TITLE}}", &html_escape(title));
+    format!("{head}{body}{tail}")
 }
 
 #[derive(Deserialize)]
@@ -985,14 +1044,23 @@ mod tests {
             .to_owned()
     }
 
-    fn hidden_field(body: &str, name: &str) -> String {
-        let marker = format!("name=\"{name}\" value=\"");
-        let start = body
-            .find(&marker)
-            .unwrap_or_else(|| panic!("no {name} field"))
-            + marker.len();
-        let end = body[start..].find('"').unwrap();
-        body[start..start + end].to_owned()
+    /// The pending sign-in, nonce and MAC that a consent POST carries. The consent
+    /// page no longer shows them, so tests read them from the store and the cookie.
+    fn consent_fields(proxy: &OAuthProxy, headers: &HeaderMap) -> (String, String, String) {
+        let binding_pair = cookie_pair(headers, BINDING_COOKIE);
+        let binding = binding_pair.split_once('=').unwrap().1;
+        let pending = proxy
+            .pending
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(_, entry)| entry.binding == binding)
+            .map(|(id, _)| id.clone())
+            .expect("a pending sign-in for this browser");
+        let nonce = consent_cookie(headers);
+        let nonce = nonce.split_once('=').unwrap().1.to_owned();
+        let mac = proxy.mac(&pending, &nonce);
+        (pending, nonce, mac)
     }
 
     fn consent_cookie(headers: &HeaderMap) -> String {
@@ -1061,6 +1129,62 @@ mod tests {
             html_escape("<a href=\"x\">'&'</a>"),
             "&lt;a href=&quot;x&quot;&gt;&#x27;&amp;&#x27;&lt;/a&gt;"
         );
+    }
+
+    #[test]
+    fn pinned_frame_is_rendered_byte_for_byte_with_only_the_four_slots_filled() {
+        let rendered = pinned_page("consent", "Connect a.example to Colombo", "<p>Body</p>");
+        let expected = PINNED_FRAME
+            .replace("{{KIND}}", "consent")
+            .replace("{{PRODUCT}}", "Colombo")
+            .replace("{{TITLE}}", "Connect a.example to Colombo")
+            .replace("{{BODY}}", "<p>Body</p>");
+        assert_eq!(rendered, expected);
+        assert!(!rendered.contains("{{"), "no slot is left unfilled");
+        assert!(rendered.starts_with("<!doctype html>\n<html lang=\"en\">\n<head>\n"));
+        assert!(rendered.ends_with("</main>\n</body>\n</html>"));
+    }
+
+    #[test]
+    fn pinned_pages_have_no_script_and_no_external_reference() {
+        for rendered in [
+            pinned_page("connect", "Colombo MCP server", "<p>Body</p>"),
+            pinned_page("refused", "Sign-in refused", "<p>Body</p>"),
+        ] {
+            let lower = rendered.to_ascii_lowercase();
+            assert!(!lower.contains("<script"));
+            assert!(!lower.contains("src="));
+            assert!(!lower.contains("<link"));
+            assert!(!lower.contains("@import"));
+            assert!(!lower.contains("url("));
+            assert!(
+                !lower.contains("http"),
+                "no external URL in the frame or body"
+            );
+            assert!(!lower.contains("href="));
+        }
+    }
+
+    #[test]
+    fn connect_page_escapes_endpoint_and_keeps_external_url_as_text() {
+        let rendered = connect_page("https://example.test/<mcp>");
+        assert!(rendered.contains("<code>https://example.test/&lt;mcp&gt;</code>"));
+        assert!(!rendered.to_ascii_lowercase().contains("<script"));
+        assert!(!rendered.contains("src="));
+        assert!(!rendered.contains("<link"));
+        assert!(!rendered.contains("href="));
+    }
+
+    #[tokio::test]
+    async fn consent_page_escapes_request_host_and_has_no_form_or_action() {
+        let response = consent_page("chat<evil.example");
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        let rendered = String::from_utf8(bytes.to_vec()).unwrap();
+        assert!(rendered.contains("chat&lt;evil.example"));
+        assert!(!rendered.contains("chat<evil.example"));
+        assert!(!rendered.to_ascii_lowercase().contains("<script"));
+        assert!(!rendered.contains("<form"));
+        assert!(!rendered.contains("href="));
     }
 
     #[test]
@@ -1280,7 +1404,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn allowlisted_https_callback_shows_consent_with_nonce_cookie_and_mac() {
+    async fn allowlisted_https_callback_shows_consent_with_nonce_cookie_and_no_action() {
         let harness = harness(true, false);
         let (status, headers, body) = send(&harness.proxy, get(&authorize_path(CLAUDE, "s"))).await;
         assert_eq!(status, StatusCode::OK);
@@ -1298,11 +1422,26 @@ mod tests {
                 "{attribute} missing from {set_cookie}"
             );
         }
-        assert!(body.contains("action=\"/oauth/consent\""));
-        assert!(body.contains("Allow claude.ai"));
-        let nonce = hidden_field(&body, "nonce");
-        assert!(consent_cookie(&headers).ends_with(&nonce));
-        assert_eq!(hidden_field(&body, "mac").len(), 64);
+        assert!(body.contains("<main data-kind=\"consent\">"));
+        assert!(body.contains("Connect claude.ai to Colombo"));
+        // The pinned frame has no form, and a link to the POST would be a GET, so
+        // the page offers no continue action at all.
+        assert!(!body.contains("<form"));
+        assert!(!body.contains("class=\"action\""));
+        assert!(!body.contains("href="));
+        let nonce = consent_cookie(&headers);
+        let nonce = nonce.split_once('=').unwrap().1;
+        // A GET must not confirm consent: the old continue route is gone.
+        let (status, continue_headers, _) = send(
+            &harness.proxy,
+            get(&format!(
+                "/oauth/consent/continue?pending=p&nonce={nonce}&mac=m"
+            )),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert!(continue_headers.get(header::LOCATION).is_none());
+        assert!(harness.exchange.calls.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -1343,10 +1482,8 @@ mod tests {
     #[tokio::test]
     async fn consent_needs_a_matching_binding_cookie_and_a_valid_mac() {
         let harness = harness(true, false);
-        let (_, headers, body) = send(&harness.proxy, get(&authorize_path(CLAUDE, "s"))).await;
-        let pending = hidden_field(&body, "pending");
-        let nonce = hidden_field(&body, "nonce");
-        let mac = hidden_field(&body, "mac");
+        let (_, headers, _) = send(&harness.proxy, get(&authorize_path(CLAUDE, "s"))).await;
+        let (pending, nonce, mac) = consent_fields(&harness.proxy, &headers);
         let cookie = consent_cookie(&headers);
 
         let mismatched = format!("colombo_oauth_consent={}", "0".repeat(43));
@@ -1405,10 +1542,8 @@ mod tests {
     #[tokio::test]
     async fn consent_for_an_expired_sign_in_is_refused() {
         let harness = harness(true, false);
-        let (_, headers, body) = send(&harness.proxy, get(&authorize_path(CLAUDE, "s"))).await;
-        let pending = hidden_field(&body, "pending");
-        let nonce = hidden_field(&body, "nonce");
-        let mac = hidden_field(&body, "mac");
+        let (_, headers, _) = send(&harness.proxy, get(&authorize_path(CLAUDE, "s"))).await;
+        let (pending, nonce, mac) = consent_fields(&harness.proxy, &headers);
         harness.clock.advance(PENDING_TTL);
         let cookie = consent_cookie(&headers);
         let (status, _, _) = send(
@@ -1499,23 +1634,19 @@ mod tests {
     async fn a_consented_cognito_url_sent_to_another_browser_cannot_finish_sign_in() {
         let harness = harness(true, false);
         // The attacker starts a claude.ai sign-in and clicks Allow in their own browser.
-        let (_, headers, body) = send(&harness.proxy, get(&authorize_path(CLAUDE, "s"))).await;
+        let (_, headers, _) = send(&harness.proxy, get(&authorize_path(CLAUDE, "s"))).await;
         let attacker_cookies = format!(
             "{}; {}",
             consent_cookie(&headers),
             cookie_pair(&headers, BINDING_COOKIE)
         );
-        let pending = hidden_field(&body, "pending");
+        let (pending, nonce, mac) = consent_fields(&harness.proxy, &headers);
         let (status, headers, _) = send(
             &harness.proxy,
             form_post(
                 "/oauth/consent",
                 Some(&attacker_cookies),
-                &[
-                    ("pending", &pending),
-                    ("nonce", &hidden_field(&body, "nonce")),
-                    ("mac", &hidden_field(&body, "mac")),
-                ],
+                &[("pending", &pending), ("nonce", &nonce), ("mac", &mac)],
             ),
         )
         .await;
@@ -1535,23 +1666,19 @@ mod tests {
         assert!(harness.proxy.codes.lock().unwrap().is_empty());
 
         // The browser that started and consented completes its own sign-in.
-        let (_, headers, body) = send(&harness.proxy, get(&authorize_path(CLAUDE, "s"))).await;
+        let (_, headers, _) = send(&harness.proxy, get(&authorize_path(CLAUDE, "s"))).await;
         let cookies = format!(
             "{}; {}",
             consent_cookie(&headers),
             cookie_pair(&headers, BINDING_COOKIE)
         );
-        let pending = hidden_field(&body, "pending");
+        let (pending, nonce, mac) = consent_fields(&harness.proxy, &headers);
         send(
             &harness.proxy,
             form_post(
                 "/oauth/consent",
                 Some(&cookies),
-                &[
-                    ("pending", &pending),
-                    ("nonce", &hidden_field(&body, "nonce")),
-                    ("mac", &hidden_field(&body, "mac")),
-                ],
+                &[("pending", &pending), ("nonce", &nonce), ("mac", &mac)],
             ),
         )
         .await;

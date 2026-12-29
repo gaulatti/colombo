@@ -202,7 +202,9 @@ pub fn requirement(body: &[u8]) -> (&'static str, Option<String>) {
 async fn gate(State(state): State<Arc<McpState>>, request: Request, next: Next) -> Response {
     match *request.method() {
         Method::POST => admit(&state, request, next).await,
-        Method::GET if accepts_html(request.headers()) => connect_page(),
+        Method::GET if accepts_html(request.headers()) => {
+            connect_page("https://colombo.gaulatti.com/mcp")
+        }
         _ => method_not_allowed(),
     }
 }
@@ -373,18 +375,11 @@ fn method_not_allowed() -> Response {
         .into_response()
 }
 
-const CONNECT_PAGE: &str = "<!doctype html><html><head><meta charset=\"utf-8\">\
-    <title>Colombo MCP</title></head><body><h1>Colombo MCP endpoint</h1>\
-    <p>This address is an MCP endpoint. Add https://colombo.gaulatti.com/mcp as a custom \
-    connector in your AI client, then sign in with your Colombo account.</p>\
-    <p>Read-only tools: get_health, list_uploads, retry_notification (reports only).</p>\
-    </body></html>";
-
-fn connect_page() -> Response {
+fn connect_page(endpoint: &str) -> Response {
     (
         StatusCode::OK,
         [(header::CACHE_CONTROL, "no-store")],
-        Html(CONNECT_PAGE),
+        Html(oauth::connect_page(endpoint)),
     )
         .into_response()
 }
@@ -691,7 +686,7 @@ mod tests {
                 .unwrap()
                 .starts_with("text/html")
         );
-        assert!(body.contains("Colombo MCP endpoint"));
+        assert!(body.contains("Colombo MCP server"));
     }
 
     #[tokio::test]
