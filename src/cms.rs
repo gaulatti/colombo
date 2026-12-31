@@ -362,4 +362,5 @@ mod tests {
 }
 
 // Service-backed tests of this module live outside the source file.
+#[cfg(test)]
 include!("../tests/specs/cms.http.spec.rs");
