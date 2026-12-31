@@ -67,23 +67,9 @@ jobs:
       CARGO_PROFILE_TEST_DEBUG: 0
       CARGO_INCREMENTAL: 0
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 20
     permissions:
       contents: read
-    services:
-      postgres:
-        image: >-
-          ${{ (github.event_name == 'pull_request' ||
-              (github.event_name == 'workflow_dispatch' && inputs.pull_request == '' && !inputs.check_provider && !inputs.check_author)) && 'postgres:17-alpine' || '' }}
-        env:
-          POSTGRES_USER: colombo
-          POSTGRES_PASSWORD: colombo
-          POSTGRES_DB: colombo
-        ports:
-          - 55436:5432
-        options: >-
-          --health-cmd "pg_isready -U colombo -d colombo"
-          --health-interval 2s --health-timeout 5s --health-retries 20
     needs: resolve-clouseau
     steps:
       - uses: actions/checkout@v4
@@ -106,19 +92,10 @@ jobs:
         with:
           toolchain: 1.98.0
           components: rustfmt, clippy
-      - uses: dtolnay/rust-toolchain@nightly
-        if: *verify-code
-        with:
-          toolchain: nightly-2026-10-01
-          components: llvm-tools-preview
       - uses: Swatinem/rust-cache@v2
         if: *verify-code
         with:
           cache-on-failure: true
-      - uses: taiki-e/install-action@v2
-        if: *verify-code
-        with:
-          tool: cargo-llvm-cov@0.8.7
       - name: Set up Python for frozen shared tests
         if: *verify-code
         uses: actions/setup-python@v5
@@ -142,44 +119,13 @@ jobs:
         run: |
           cargo +1.98.0 fmt --all -- --check
           cargo +1.98.0 clippy --locked --all-targets --all-features -- -D warnings
-      - name: Run all targets with branch instrumentation
-        if: *verify-code
-        id: coverage
-        run: |
-          cargo +nightly-2026-10-01 llvm-cov clean --workspace
-          cargo +nightly-2026-10-01 llvm-cov \
-            --locked --all-targets --all-features --branch \
-            --no-cfg-coverage --no-cfg-coverage-nightly \
-            --json --output-path coverage.json
+      # Quick checks only (owner order 2026-12-14). The Rust unit tests share
+      # src/test_support.rs, which connects to PostgreSQL on 127.0.0.1:55436 and
+      # panics without it, so the full test run, 100% coverage gate, container
+      # build and tests/e2e.sh moved to backend-deploy.yml's promotion job.
       - name: Run documentation tests
         if: *verify-code
         run: cargo +1.98.0 test --locked --doc --all-features
-      - name: Enforce 100% line and branch coverage
-        if: *verify-code
-        uses: ./.clouseau-ci
-        with:
-          operation: coverage
-          coverage-report: coverage.json
-          source-directory: src
-      - name: Build verification container
-        if: *verify-code
-        uses: ./.github/actions/build-container
-      - name: Verify container boundary
-        if: *verify-code
-        env:
-          COLOMBO_TEST_IMAGE: colombo:ci
-          COLOMBO_E2E_SKIP_BUILD: '1'
-        run: ./tests/e2e.sh
-      - name: Retain coverage evidence
-        if: >-
-          always() && (github.event_name == 'pull_request' ||
-          (github.event_name == 'workflow_dispatch' && inputs.pull_request == '' && !inputs.check_provider && !inputs.check_author)) &&
-          steps.coverage.outcome == 'success'
-        uses: actions/upload-artifact@v4
-        with:
-          name: coverage-${{ github.run_id }}-${{ github.run_attempt }}
-          path: coverage.json
-          if-no-files-found: error
 
   assess-intent:
     if: &review-event >-
