@@ -23,6 +23,7 @@ pub struct Metrics {
     pub mcp_tool_calls: IntCounterVec,
     pub mcp_auth: IntCounterVec,
     pub mcp_oauth: IntCounterVec,
+    pub authentication_unavailable: IntCounterVec,
 }
 
 const MCP_TOOLS: &[&str] = &["get_health", "list_uploads", "retry_notification", "other"];
@@ -64,6 +65,41 @@ fn bounded(value: &str, allowed: &'static [&'static str]) -> &'static str {
 }
 
 impl Metrics {
+    pub fn record_authentication_unavailable(
+        &self,
+        source: &'static str,
+        tenant_id: &str,
+        stage: &'static str,
+        reason: &str,
+    ) {
+        let source = bounded(source, &["ftp", "http_upload"]);
+        let stage = bounded(stage, &["tenant_lookup", "cms_validation", "ingress"]);
+        let reason = if let Some(status) = reason
+            .strip_prefix("http_5xx_")
+            .and_then(|value| value.parse::<u16>().ok())
+            .filter(|status| (500..=599).contains(status))
+        {
+            format!("http_5xx_{status}")
+        } else {
+            bounded(
+                reason,
+                &[
+                    "database",
+                    "connect",
+                    "timeout",
+                    "redirect",
+                    "invalid_body",
+                    "io",
+                ],
+            )
+            .to_owned()
+        };
+        tracing::warn!(tenant_id, stage, reason, "authentication unavailable");
+        self.authentication_unavailable
+            .with_label_values(&[source, stage, &reason])
+            .inc();
+    }
+
     /// Records one MCP tool call. Unknown tool names and results count as `other`.
     pub fn record_mcp_tool(&self, tool: &str, result: &str) {
         self.mcp_tool_calls
@@ -96,6 +132,13 @@ impl Metrics {
                 "Authentication attempts",
             ),
             &["source", "result"],
+        )?;
+        let authentication_unavailable = IntCounterVec::new(
+            Opts::new(
+                "colombo_authentication_unavailable_total",
+                "Unavailable authentication checks",
+            ),
+            &["source", "stage", "reason"],
         )?;
         let ftp_connection_events = IntCounterVec::new(
             Opts::new(
@@ -224,6 +267,7 @@ impl Metrics {
         }
 
         registry.register(Box::new(authentication_attempts.clone()))?;
+        registry.register(Box::new(authentication_unavailable.clone()))?;
         registry.register(Box::new(ftp_connection_events.clone()))?;
         registry.register(Box::new(upload_events.clone()))?;
         registry.register(Box::new(dependency_duration.clone()))?;
@@ -246,6 +290,7 @@ impl Metrics {
         Ok(Arc::new(Self {
             registry,
             authentication_attempts,
+            authentication_unavailable,
             ftp_connection_events,
             upload_events,
             dependency_duration,
@@ -272,6 +317,95 @@ impl Metrics {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unavailable_authentication_records_only_classified_diagnostics() {
+        let metrics = Metrics::new("auth-reasons-test").unwrap();
+        let output = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let subscriber = tracing_subscriber::fmt()
+            .without_time()
+            .with_ansi(false)
+            .with_writer(CapturedWriter(output.clone()))
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            for (stage, reason) in [
+                ("tenant_lookup", "database"),
+                ("cms_validation", "connect"),
+                ("cms_validation", "timeout"),
+                ("cms_validation", "redirect"),
+                ("cms_validation", "http_5xx_503"),
+                ("cms_validation", "invalid_body"),
+                ("ingress", "io"),
+            ] {
+                metrics.record_authentication_unavailable("ftp", "tenant-42", stage, reason);
+            }
+        });
+        let logs = String::from_utf8(output.lock().unwrap().clone()).unwrap();
+        let exposition = String::from_utf8(metrics.encode().unwrap()).unwrap();
+        assert_eq!(logs.lines().count(), 7);
+        for (stage, reason) in [
+            ("tenant_lookup", "database"),
+            ("cms_validation", "connect"),
+            ("cms_validation", "timeout"),
+            ("cms_validation", "redirect"),
+            ("cms_validation", "http_5xx_503"),
+            ("cms_validation", "invalid_body"),
+            ("ingress", "io"),
+        ] {
+            assert!(logs.contains(&format!("reason={reason:?}")));
+            assert!(logs.contains(&format!("stage={stage:?}")));
+            assert!(exposition.contains(&format!("reason=\"{reason}\"")));
+            assert!(exposition.contains(&format!("stage=\"{stage}\"")));
+        }
+        assert!(logs.contains("tenant_id=\"tenant-42\""));
+        assert!(exposition.contains("colombo_authentication_unavailable_total"));
+    }
+
+    #[test]
+    fn unavailable_metric_normalizes_untrusted_diagnostic_labels() {
+        let metrics = Metrics::new("auth-label-bound-test").unwrap();
+        metrics.record_authentication_unavailable(
+            "https://host/private?secret=value",
+            "tenant-42",
+            "https://host/private?secret=value",
+            "https://host/private?secret=value",
+        );
+        metrics.record_authentication_unavailable(
+            "ftp",
+            "tenant-42",
+            "cms_validation",
+            "http_5xx_503",
+        );
+        let exposition = String::from_utf8(metrics.encode().unwrap()).unwrap();
+        assert!(exposition.contains("stage=\"other\""));
+        assert!(exposition.contains("reason=\"other\""));
+        assert!(exposition.contains("stage=\"cms_validation\""));
+        assert!(exposition.contains("reason=\"http_5xx_503\""));
+        assert!(exposition.contains("source=\"other\""));
+        assert!(!exposition.contains("secret=value"));
+    }
+
+    #[derive(Clone)]
+    struct CapturedWriter(Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for CapturedWriter {
+        type Writer = Self;
+
+        fn make_writer(&'a self) -> Self::Writer {
+            self.clone()
+        }
+    }
+
+    impl std::io::Write for CapturedWriter {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
 
     #[test]
     fn mcp_families_are_exposed_bounded_and_free_of_identifiers() {

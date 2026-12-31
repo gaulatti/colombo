@@ -190,3 +190,166 @@ impl Drop for Mock {
         self.task.abort();
     }
 }
+
+/// In-memory authentication dependencies: no database, socket, client, or file is opened.
+#[derive(Clone, Copy, Debug)]
+pub enum AuthFault {
+    Success,
+    Database,
+    UnknownUser,
+    Denied,
+    Connect,
+    Timeout,
+    Redirect,
+    Server,
+    InvalidBody,
+    Ingress,
+}
+
+pub const AUTH_SECRETS: &[&str] = &[
+    "planted-password",
+    "planted-key",
+    "planted-api-key",
+    "planted-s3-access",
+    "planted-s3-secret",
+    "planted-s3-token",
+    "planted-endpoint-path",
+    "planted-query",
+    "planted-username",
+];
+
+pub fn auth_session() -> SessionData {
+    let mut value = session("https://example.invalid");
+    value.tenant.ftp_username = "planted-username".into();
+    value.tenant.api_key = "planted-api-key".into();
+    value.tenant.validation_endpoint = "https://example.invalid/planted-endpoint-path/planted-password/planted-key/planted-api-key/planted-s3-access/planted-s3-secret/planted-s3-token?token=planted-query".into();
+    value.validation_key = Some("planted-key".into());
+    let upload = value.upload.as_mut().unwrap();
+    upload.access_key_id = "planted-s3-access".into();
+    upload.secret_access_key = "planted-s3-secret".into();
+    upload.session_token = "planted-s3-token".into();
+    value
+}
+
+pub async fn auth_lookup(fault: AuthFault) -> Result<Option<Tenant>, sqlx::Error> {
+    match fault {
+        AuthFault::Database => Err(sqlx::Error::Protocol(AUTH_SECRETS.join("/"))),
+        AuthFault::UnknownUser => Ok(None),
+        _ => Ok(Some(auth_session().tenant)),
+    }
+}
+
+pub async fn auth_validate(
+    metrics: Arc<crate::metrics::Metrics>,
+    fault: AuthFault,
+    tenant: Tenant,
+    password: &str,
+) -> Result<SessionData, crate::cms::ValidationError> {
+    let transport = async {
+        let status = match fault {
+            AuthFault::Denied => 401,
+            AuthFault::Redirect => 302,
+            AuthFault::Server => 503,
+            _ => 200,
+        };
+        if matches!(fault, AuthFault::Connect | AuthFault::Timeout) {
+            // Construct a real secret-bearing reqwest error entirely in memory.
+            let response: reqwest::Response = axum::http::Response::builder()
+                .status(503)
+                .body(String::new())
+                .unwrap()
+                .into();
+            let error = response
+                .error_for_status()
+                .unwrap_err()
+                .with_url(url::Url::parse(&tenant.validation_endpoint).unwrap());
+            let debug = format!("{error:?}");
+            for secret in &AUTH_SECRETS[..8] {
+                assert!(
+                    debug.contains(secret),
+                    "fixture must retain planted URL data"
+                );
+            }
+            return Err((matches!(fault, AuthFault::Timeout), error));
+        }
+        let body = if matches!(fault, AuthFault::InvalidBody) {
+            AUTH_SECRETS.join("/")
+        } else {
+            validation(&auth_session())
+        };
+        Ok(axum::http::Response::builder()
+            .status(status)
+            .body(body)
+            .unwrap()
+            .into())
+    };
+    crate::cms::CmsClient::validate_with(&metrics, &tenant, password, "validation_login", transport)
+        .await
+}
+
+#[derive(Clone)]
+struct AuthLogWriter(Arc<Mutex<Vec<u8>>>);
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for AuthLogWriter {
+    type Writer = Self;
+    fn make_writer(&'a self) -> Self {
+        self.clone()
+    }
+}
+impl std::io::Write for AuthLogWriter {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+pub async fn capture_auth<F: std::future::Future>(future: F) -> (F::Output, String) {
+    use tracing::instrument::WithSubscriber;
+    let output = Arc::new(Mutex::new(Vec::new()));
+    let subscriber = tracing_subscriber::fmt()
+        .without_time()
+        .with_ansi(false)
+        .with_writer(AuthLogWriter(output.clone()))
+        .finish();
+    let result = future.with_subscriber(subscriber).await;
+    let logs = String::from_utf8(output.lock().unwrap().clone()).unwrap();
+    (result, logs)
+}
+
+pub fn assert_auth_diagnostic(
+    metrics: &crate::metrics::Metrics,
+    logs: &str,
+    source: &str,
+    stage: &str,
+    reason: &str,
+) {
+    let exposition = String::from_utf8(metrics.encode().unwrap()).unwrap();
+    assert_eq!(
+        logs.lines().filter(|line| line.contains("WARN")).count(),
+        1,
+        "{logs}"
+    );
+    assert!(logs.contains(&format!("stage=\"{stage}\"")), "{logs}");
+    assert!(logs.contains(&format!("reason=\"{reason}\"")), "{logs}");
+    assert!(logs.contains("tenant_id="));
+    let expected = format!(
+        "colombo_authentication_unavailable_total{{reason=\"{reason}\",source=\"{source}\",stage=\"{stage}\"}} 1"
+    );
+    assert!(
+        exposition.lines().any(|line| line == expected),
+        "{exposition}"
+    );
+    for secret in AUTH_SECRETS {
+        assert!(!logs.contains(secret), "log contains planted data");
+        assert!(!exposition.contains(secret), "metric contains planted data");
+    }
+}
+
+pub fn assert_auth_attempt(metrics: &crate::metrics::Metrics, source: &str) {
+    let exposition = String::from_utf8(metrics.encode().unwrap()).unwrap();
+    assert!(exposition.contains(&format!(
+        "colombo_authentication_attempts_total{{result=\"unavailable\",source=\"{source}\"}} 1"
+    )));
+}

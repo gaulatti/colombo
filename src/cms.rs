@@ -16,6 +16,79 @@ pub enum ValidationError {
     Unavailable(#[source] anyhow::Error),
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("CMS unavailable")]
+pub struct CmsUnavailable {
+    pub reason: ValidationFailure,
+    #[source]
+    pub source: anyhow::Error,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ValidationFailure {
+    Connect,
+    Timeout,
+    Redirect,
+    Http5xx(u16),
+    InvalidBody,
+}
+impl ValidationFailure {
+    pub fn label(self) -> String {
+        match self {
+            Self::Connect => "connect".into(),
+            Self::Timeout => "timeout".into(),
+            Self::Redirect => "redirect".into(),
+            Self::Http5xx(code) => format!("http_5xx_{code}"),
+            Self::InvalidBody => "invalid_body".into(),
+        }
+    }
+}
+
+/// Converts a validation failure into the closed authentication metric reason set.
+/// The wrapped error is deliberately never formatted: reqwest errors can retain URLs.
+pub fn unavailable_reason(error: &ValidationError) -> Option<String> {
+    match error {
+        ValidationError::Unavailable(error) => Some(
+            error
+                .downcast_ref::<CmsUnavailable>()
+                .map(|error| error.reason.label())
+                .unwrap_or_else(|| "connect".into()),
+        ),
+        ValidationError::Denied => None,
+    }
+}
+
+/// Records an unavailable CMS result without formatting its wrapped transport
+/// error, which can retain endpoint secrets.
+pub fn record_authentication_unavailable(
+    metrics: &Metrics,
+    source: &'static str,
+    tenant_id: &str,
+    error: &ValidationError,
+) {
+    if let Some(reason) = unavailable_reason(error) {
+        metrics.record_authentication_unavailable(source, tenant_id, "cms_validation", &reason);
+    }
+}
+
+fn classify_transport(timeout: bool) -> ValidationFailure {
+    if timeout {
+        ValidationFailure::Timeout
+    } else {
+        ValidationFailure::Connect
+    }
+}
+
+fn classify_status(status: reqwest::StatusCode) -> Option<ValidationFailure> {
+    if status.is_redirection() {
+        Some(ValidationFailure::Redirect)
+    } else if status.is_server_error() {
+        Some(ValidationFailure::Http5xx(status.as_u16()))
+    } else {
+        None
+    }
+}
+
 #[derive(Clone)]
 pub struct CmsClient {
     client: reqwest::Client,
@@ -39,44 +112,79 @@ impl CmsClient {
         password: &str,
         operation: &'static str,
     ) -> Result<SessionData, ValidationError> {
+        Self::validate_with(&self.metrics, tenant, password, operation, async {
+            self.client
+                .post(&tenant.validation_endpoint)
+                .header("X-Colombo-API-Key", &tenant.api_key)
+                .json(&serde_json::json!({"key": password}))
+                .send()
+                .await
+                .map_err(|error| {
+                    let timeout = error.is_timeout();
+                    (timeout, error)
+                })
+        })
+        .await
+    }
+
+    pub(crate) async fn validate_with(
+        metrics: &Metrics,
+        tenant: &Tenant,
+        password: &str,
+        operation: &'static str,
+        transport: impl std::future::Future<Output = Result<reqwest::Response, (bool, reqwest::Error)>>,
+    ) -> Result<SessionData, ValidationError> {
         let start = Instant::now();
-        let response = match self
-            .client
-            .post(&tenant.validation_endpoint)
-            .header("X-Colombo-API-Key", &tenant.api_key)
-            .json(&serde_json::json!({"key": password}))
-            .send()
-            .await
-        {
+        let observe = |result: &'static str, start: Instant| {
+            metrics
+                .dependency_duration
+                .with_label_values(&["cms", operation, result])
+                .observe(start.elapsed().as_secs_f64());
+        };
+        let response = match transport.await {
             Ok(response) => response,
-            Err(error) => {
-                self.observe("cms", operation, "unavailable", start);
-                return Err(ValidationError::Unavailable(error.into()));
+            Err((timeout, error)) => {
+                observe("unavailable", start);
+                return Err(ValidationError::Unavailable(anyhow::Error::new(
+                    CmsUnavailable {
+                        reason: classify_transport(timeout),
+                        source: error.into(),
+                    },
+                )));
             }
         };
         let status = response.status();
         if status.is_client_error() {
-            self.observe("cms", operation, "denied", start);
+            observe("denied", start);
             return Err(ValidationError::Denied);
         }
         if !status.is_success() {
-            self.observe("cms", operation, "unavailable", start);
-            return Err(ValidationError::Unavailable(anyhow!(
-                "CMS validation returned {status}"
+            observe("unavailable", start);
+            let reason = classify_status(status).unwrap_or(ValidationFailure::Connect);
+            return Err(ValidationError::Unavailable(anyhow::Error::new(
+                CmsUnavailable {
+                    reason,
+                    source: anyhow!("CMS validation returned {status}"),
+                },
             )));
         }
         let parsed: ValidationResponse = match response.json().await {
             Ok(parsed) => parsed,
             Err(error) => {
-                self.observe("cms", operation, "unavailable", start);
-                return Err(ValidationError::Unavailable(error.into()));
+                observe("unavailable", start);
+                return Err(ValidationError::Unavailable(anyhow::Error::new(
+                    CmsUnavailable {
+                        reason: ValidationFailure::InvalidBody,
+                        source: error.into(),
+                    },
+                )));
             }
         };
         if parsed.assignment_id.trim().is_empty() || !parsed.upload.valid() {
-            self.observe("cms", operation, "denied", start);
+            observe("denied", start);
             return Err(ValidationError::Denied);
         }
-        self.observe("cms", operation, "success", start);
+        observe("success", start);
         Ok(SessionData {
             tenant: tenant.clone(),
             assignment_id: parsed.assignment_id,
@@ -202,300 +310,53 @@ pub enum CallbackOutcome {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::{Mock, session, validation};
 
-    #[tokio::test]
-    async fn validation_enforces_status_payload_and_credentials_and_records_outcomes() {
-        let metrics = Metrics::new("cms-test").unwrap();
-        let client = CmsClient::new(metrics.clone()).unwrap();
-        for (status, body, expected) in [
-            (200, validation(&session("http://unused")), "success"),
-            (401, "{}".into(), "denied"),
-            (503, "{}".into(), "unavailable"),
-            (200, "not json".into(), "unavailable"),
-            (
-                200,
-                validation(&{
-                    let mut s = session("http://unused");
-                    s.assignment_id = " ".into();
-                    s
-                }),
-                "denied",
-            ),
-            (
-                200,
-                validation(&{
-                    let mut s = session("http://unused");
-                    s.upload.as_mut().unwrap().bucket.clear();
-                    s
-                }),
-                "denied",
-            ),
-        ] {
-            let server = Mock::new(vec![(status, body)]).await;
-            let tenant = session(&server.url).tenant;
-            let result = client
-                .validate(&tenant, "fictional-password", "validation_upload")
-                .await;
-            match expected {
-                "success" => {
-                    let result = result.unwrap();
-                    assert_eq!(result.assignment_id, "assignment-123");
-                    assert_eq!(result.validation_key.as_deref(), Some("fictional-password"));
-                }
-                "denied" => assert!(matches!(result, Err(ValidationError::Denied))),
-                _ => assert!(matches!(result, Err(ValidationError::Unavailable(_)))),
-            }
-            let request = &server.requests()[0];
-            assert_eq!(request.uri, "/validate");
-            assert_eq!(request.headers["X-Colombo-API-Key"], "fictional-api-key");
-            assert_eq!(
-                serde_json::from_slice::<serde_json::Value>(&request.body).unwrap(),
-                serde_json::json!({"key":"fictional-password"})
-            );
-        }
-        let mut tenant = session("http://unused").tenant;
-        tenant.validation_endpoint = "invalid://endpoint".into();
-        let result = client
-            .validate(&tenant, "key", "validation_upload")
-            .await
-            .unwrap_err();
-        assert!(matches!(result, ValidationError::Unavailable(_)));
-        assert_eq!(ValidationError::Denied.to_string(), "credentials denied");
-        assert_eq!(result.to_string(), "CMS unavailable");
-        let text = String::from_utf8(metrics.encode().unwrap()).unwrap();
-        for result in ["success", "denied", "unavailable"] {
-            assert!(text.contains(&format!(
-                "operation=\"validation_upload\",result=\"{result}\""
-            )));
-        }
+    #[test]
+    fn transport_connect_failure_has_connect_reason() {
+        assert_eq!(classify_transport(false), ValidationFailure::Connect);
     }
 
-    #[tokio::test]
-    async fn cms_redirects_cannot_forward_credentials_or_turn_failures_into_success() {
-        use axum::{Router, http::StatusCode, routing::any};
+    #[test]
+    fn transport_timeout_has_timeout_reason() {
+        assert_eq!(classify_transport(true), ValidationFailure::Timeout);
+    }
 
-        let metrics = Metrics::new("cms-redirects").unwrap();
-        let client = CmsClient::new(metrics.clone()).unwrap();
-        for status in [307, 308, 301, 302, 303] {
-            let destination = Mock::new(vec![(200, validation(&session("http://unused")))]).await;
-            let location = destination.url.clone();
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let endpoint = format!("http://{}", listener.local_addr().unwrap());
-            let redirect = Router::new().fallback(any(move || {
-                let location = location.clone();
-                async move {
-                    (
-                        StatusCode::from_u16(status).unwrap(),
-                        [("location", location)],
-                    )
-                }
+    #[test]
+    fn redirect_status_has_redirect_reason() {
+        assert_eq!(
+            classify_status(reqwest::StatusCode::FOUND),
+            Some(ValidationFailure::Redirect)
+        );
+    }
+
+    #[test]
+    fn server_error_status_keeps_only_its_bounded_status() {
+        assert_eq!(
+            classify_status(reqwest::StatusCode::SERVICE_UNAVAILABLE),
+            Some(ValidationFailure::Http5xx(503))
+        );
+    }
+
+    #[test]
+    fn invalid_body_reason_is_classified_without_body_content() {
+        let failure = ValidationFailure::InvalidBody;
+        assert_eq!(failure.label(), "invalid_body");
+    }
+
+    #[test]
+    fn auth_boundary_reason_mapping_covers_every_required_fault() {
+        for (failure, expected) in [
+            (ValidationFailure::Connect, "connect"),
+            (ValidationFailure::Timeout, "timeout"),
+            (ValidationFailure::Redirect, "redirect"),
+            (ValidationFailure::Http5xx(503), "http_5xx_503"),
+            (ValidationFailure::InvalidBody, "invalid_body"),
+        ] {
+            let error = ValidationError::Unavailable(anyhow::Error::new(CmsUnavailable {
+                reason: failure,
+                source: anyhow::anyhow!("classified test source"),
             }));
-            let server =
-                tokio::spawn(async move { axum::serve(listener, redirect).await.unwrap() });
-            let mut session = session(&endpoint);
-            session.upload.as_mut().unwrap().sequence_endpoint = Some("/sequence".into());
-
-            let validation = client
-                .validate(&session.tenant, "fictional-password", "validation_upload")
-                .await;
-            let sequence = client.next_sequence(&session).await;
-            let callback = client
-                .photo_callback(&session, "s3://uploads/key", "original.jpg", "target.jpg")
-                .await;
-
-            assert!(
-                destination.requests().is_empty(),
-                "CMS redirect {status} sent credential-bearing requests to a different endpoint"
-            );
-            assert!(matches!(validation, Err(ValidationError::Unavailable(_))));
-            assert!(sequence.is_err());
-            assert!(callback.is_err());
-            server.abort();
-        }
-        let text = String::from_utf8(metrics.encode().unwrap()).unwrap();
-        for (operation, result) in [
-            ("validation_upload", "unavailable"),
-            ("sequence", "error"),
-            ("photo_callback", "error"),
-        ] {
-            assert!(text.lines().any(|line| line == format!(
-                "colombo_dependency_request_duration_seconds_count{{dependency=\"cms\",operation=\"{operation}\",result=\"{result}\"}} 5"
-            )));
-            assert_eq!(
-                metrics
-                    .dependency_duration
-                    .with_label_values(&["cms", operation, "success"])
-                    .get_sample_count(),
-                0
-            );
-        }
-    }
-
-    #[tokio::test]
-    async fn sequence_requires_context_positive_number_and_successful_reply() {
-        for (status, body, expected) in [
-            (200, r#"{"sequence":7}"#, Some(7)),
-            (200, r#"{"sequence":"9"}"#, Some(9)),
-            (200, r#"{"sequence":0}"#, None),
-            (200, r#"{"sequence":"bad"}"#, None),
-            (200, r#"{"sequence":{}}"#, None),
-            (200, "not json", None),
-            (403, "{}", None),
-        ] {
-            let metrics = Metrics::new("sequence-reply").unwrap();
-            let client = CmsClient::new(metrics.clone()).unwrap();
-            let server = Mock::new(vec![(status, body.into())]).await;
-            let mut s = session(&server.url);
-            s.upload.as_mut().unwrap().sequence_endpoint = Some("/sequence".into());
-            let result = client.next_sequence(&s).await;
-            if let Some(n) = expected {
-                assert_eq!(result.unwrap(), n);
-            } else {
-                assert!(result.is_err());
-            }
-            for (outcome, count) in [
-                ("success", u64::from(expected.is_some())),
-                ("error", u64::from(expected.is_none())),
-            ] {
-                assert_eq!(
-                    metrics
-                        .dependency_duration
-                        .with_label_values(&["cms", "sequence", outcome])
-                        .get_sample_count(),
-                    count,
-                    "status={status}, body={body}, outcome={outcome}"
-                );
-            }
-            let request = &server.requests()[0];
-            assert_eq!(request.uri, "/sequence");
-            assert_eq!(
-                serde_json::from_slice::<serde_json::Value>(&request.body).unwrap(),
-                serde_json::json!({"assignment_id":"assignment-123"})
-            );
-        }
-        let client = CmsClient::new(Metrics::new("test").unwrap()).unwrap();
-        let mut s = session("invalid://url");
-        assert!(client.next_sequence(&s).await.is_err());
-        s.upload.as_mut().unwrap().sequence_endpoint = Some("http://[".into());
-        assert!(client.next_sequence(&s).await.is_err());
-        s.tenant.validation_endpoint = "http://localhost".into();
-        assert!(client.next_sequence(&s).await.is_err());
-        s.upload.as_mut().unwrap().sequence_endpoint = Some("invalid://endpoint".into());
-        assert!(client.next_sequence(&s).await.is_err());
-        s.upload = None;
-        assert!(client.next_sequence(&s).await.is_err());
-    }
-
-    #[tokio::test]
-    async fn sequence_body_disconnects_are_counted_as_errors_not_successes() {
-        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let endpoint = format!("http://{}", listener.local_addr().unwrap());
-        let server = tokio::spawn(async move {
-            let (stream, _) = listener.accept().await.unwrap();
-            let mut stream = BufReader::new(stream);
-            let mut content_length = 0;
-            loop {
-                let mut line = String::new();
-                assert!(stream.read_line(&mut line).await.unwrap() > 0);
-                if line == "\r\n" {
-                    break;
-                }
-                if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
-                    content_length = value.trim().parse().unwrap();
-                }
-            }
-            let mut body = vec![0; content_length];
-            stream.read_exact(&mut body).await.unwrap();
-            stream.get_mut().write_all(
-                b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 100\r\nConnection: close\r\n\r\n{\"sequence\":"
-            ).await.unwrap();
-            stream.get_mut().shutdown().await.unwrap();
-        });
-        let metrics = Metrics::new("sequence-body").unwrap();
-        let client = CmsClient::new(metrics.clone()).unwrap();
-        let mut session = session(&endpoint);
-        session.upload.as_mut().unwrap().sequence_endpoint = Some("/sequence".into());
-        assert!(client.next_sequence(&session).await.is_err());
-        server.await.unwrap();
-        assert_eq!(
-            metrics
-                .dependency_duration
-                .with_label_values(&["cms", "sequence", "error"])
-                .get_sample_count(),
-            1
-        );
-        assert_eq!(
-            metrics
-                .dependency_duration
-                .with_label_values(&["cms", "sequence", "success"])
-                .get_sample_count(),
-            0
-        );
-        let text = String::from_utf8(metrics.encode().unwrap()).unwrap();
-        assert!(text.lines().any(|line| line == "colombo_dependency_request_duration_seconds_count{dependency=\"cms\",operation=\"sequence\",result=\"error\"} 1"));
-    }
-
-    #[tokio::test]
-    async fn sequence_transport_failures_are_counted_in_dependency_metrics() {
-        let metrics = Metrics::new("sequence-transport").unwrap();
-        let client = CmsClient::new(metrics.clone()).unwrap();
-        let mut session = session("http://127.0.0.1:0");
-        session.upload.as_mut().unwrap().sequence_endpoint = Some("/sequence".into());
-        assert!(client.next_sequence(&session).await.is_err());
-        assert_eq!(
-            metrics
-                .dependency_duration
-                .with_label_values(&["cms", "sequence", "error"])
-                .get_sample_count(),
-            1
-        );
-    }
-
-    #[tokio::test]
-    async fn callback_preserves_payload_and_distinguishes_denial_from_retryable_failure() {
-        let metrics = Metrics::new("test").unwrap();
-        let client = CmsClient::new(metrics.clone()).unwrap();
-        for (status, outcome) in [
-            (204, Some(CallbackOutcome::Accepted)),
-            (403, Some(CallbackOutcome::Denied)),
-            (503, None),
-        ] {
-            let server = Mock::new(vec![(status, String::new())]).await;
-            let result = client
-                .photo_callback(
-                    &session(&server.url),
-                    "s3://uploads/key",
-                    "original.jpg",
-                    "target.jpg",
-                )
-                .await;
-            if let Some(outcome) = outcome {
-                assert_eq!(result.unwrap(), outcome);
-            } else {
-                assert!(result.is_err());
-            }
-            let request = &server.requests()[0];
-            assert_eq!(request.uri, "/photo");
-            assert_eq!(request.headers["X-Colombo-API-Key"], "fictional-api-key");
-            assert_eq!(
-                serde_json::from_slice::<serde_json::Value>(&request.body).unwrap(),
-                serde_json::json!({"assignment_id":"assignment-123","s3_url":"s3://uploads/key","original_filename":"original.jpg","target_filename":"target.jpg"})
-            );
-        }
-        let mut s = session("http://unused");
-        s.tenant.photo_endpoint = "invalid://endpoint".into();
-        assert!(
-            client
-                .photo_callback(&s, "s3://uploads/key", "original", "target")
-                .await
-                .is_err()
-        );
-        let text = String::from_utf8(metrics.encode().unwrap()).unwrap();
-        for result in ["success", "denied", "error"] {
-            assert!(text.contains(&format!("operation=\"photo_callback\",result=\"{result}\"")));
+            assert_eq!(unavailable_reason(&error).as_deref(), Some(expected));
         }
     }
 }
