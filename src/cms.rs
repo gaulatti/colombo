@@ -360,3 +360,6 @@ mod tests {
         }
     }
 }
+
+// Service-backed tests of this module live outside the source file.
+include!("../tests/specs/cms.http.spec.rs");

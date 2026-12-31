@@ -652,3 +652,6 @@ mod tests {
         }
     }
 }
+
+// Service-backed tests of this module live outside the source file.
+include!("../tests/specs/http.db.spec.rs");

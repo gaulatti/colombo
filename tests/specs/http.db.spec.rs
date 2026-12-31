@@ -22,7 +22,7 @@ mod integration_tests {
     fn router_test_paths_require_mocked_mcp_dependencies() {
         // Inspect the compiled-in source without opening a file or constructing
         // the database-backed AppState used by the older HTTP fixtures.
-        let (_, tests) = include_str!("http.rs")
+        let (_, tests) = include_str!("../../src/http.rs")
             .split_once("#[cfg(test)]\nmod tests {")
             .unwrap();
         for constructor in [
